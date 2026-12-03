@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+# uv.lock is committed: it pins the measured-release environment.
+outputs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+MUJOCO_LOG.TXT
+dag_trace.json
+
+
+# Frontend build: keep gap.viz's built bundle (shipped as package data)
+# despite the generic dist/ ignore above; never track node_modules.
+node_modules/
+!gap/viz/frontend/dist/
+!gap/viz/frontend/dist/**
+curobo_debug/
+.llm_cache/
+node_data/
+
+tmp/
+
+# GaP-alpha: this machine's environment (copy of gap_alpha/env.example.sh)
+gap_alpha/env.sh

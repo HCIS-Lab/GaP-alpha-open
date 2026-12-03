@@ -1,0 +1,46 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index d44ab28..b62340a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -92,10 +92,9 @@ graph-as-policy = { path = "../graph-as-policy", editable = true }
+ # not co-resolve the full extra set the way `uv lock` does).
+ override-dependencies = ["numpy>=1.26"]
+ 
+-# CuRobo compiles CUDA extensions at install time against the environment's
+-# torch: build it unisolated (CUDA_HOME must point at a toolkit matching
+-# torch's CUDA when syncing --extra curobo/grocery/all).
+-no-build-isolation-package = ["nvidia-curobo"]
++# cuRoboV2 builds as plain Python (kernels are compiled at run time through
++# cuda.core), so it builds in uv's normal isolated build env; building it
++# unisolated fails in a fresh venv ("No module named 'setuptools'").
+ 
+ [build-system]
+ requires = ["hatchling"]
+diff --git a/tools/curobo/pyproject.toml b/tools/curobo/pyproject.toml
+index 2adb667..0b038d4 100644
+--- a/tools/curobo/pyproject.toml
++++ b/tools/curobo/pyproject.toml
+@@ -8,7 +8,7 @@ license = { text = "MIT" }
+ 
+ dependencies = [
+   "graph-as-policy-core",
+-  # CUDA-JIT build: install with --no-build-isolation and CUDA_HOME set.
++  # cuRoboV2 compiles its CUDA kernels at run time (cuda.core); no CUDA build at install.
+   # Pinned to NVlabs' cuRoboV2 research release — the exact SHA the
+   # _curobo_impl.py port targets (newer NVlabs main removed PoseCostMetric
+   # and stopped shipping robot content).
+@@ -32,11 +32,10 @@ bypass-selection = true
+ [tool.hatch.metadata]
+ allow-direct-references = true
+ 
+-# cuRobo compiles CUDA extensions at install time against the environment's
+-# torch — build it unisolated. CUDA_HOME must point at a toolkit matching
+-# torch's CUDA version when `gap skills install curobo` runs.
++# cuRoboV2 builds as plain Python (kernels are compiled at run time through
++# cuda.core), so it builds in uv's normal isolated build env; building it
++# unisolated fails in a fresh venv ("No module named 'setuptools'").
+ [tool.uv]
+-no-build-isolation-package = ["nvidia-curobo"]
+ 
+ # Dev-only source override: until graph-as-policy-core is published to PyPI,
+ # bundles in the side-by-side open-robot-skills checkout resolve it from the

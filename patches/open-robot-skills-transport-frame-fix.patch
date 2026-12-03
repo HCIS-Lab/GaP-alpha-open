@@ -1,0 +1,61 @@
+diff --git a/skills/transporting-objects/scripts/transport_descend_linear.py b/skills/transporting-objects/scripts/transport_descend_linear.py
+index d4fb350..cb68c91 100644
+--- a/skills/transporting-objects/scripts/transport_descend_linear.py
++++ b/skills/transporting-objects/scripts/transport_descend_linear.py
+@@ -130,7 +130,27 @@ def _held_object(
+     return half[0], half[1], max(0.0, 2.0 * half[2] - surface_inset_m)
+ 
+ 
++# panda_hand -> fingertip (TCP) distance along the hand's approach (+z) axis; the same constant
++# curobo's _curobo_impl.FRANKA_HAND_TO_FINGERTIP_Z_M uses (0.0584 + 0.0445).
++HAND_TO_TCP_Z_M = 0.1029
++
++
++def _hand_for_tcp(x: float, y: float, z: float, rotation: Quaternion) -> tuple[float, float, float]:
++    """Hand-link position for a TCP at (x, y, z) with orientation ``rotation``: TCP - R @ (0, 0, d)."""
++    w, qx, qy, qz = (float(rotation[k]) for k in ("w", "x", "y", "z"))
++    # third column of the rotation matrix = the hand's local +z axis in world
++    ax = 2.0 * (qx * qz + w * qy)
++    ay = 2.0 * (qy * qz - w * qx)
++    az = 1.0 - 2.0 * (qx * qx + qy * qy)
++    return x - HAND_TO_TCP_Z_M * ax, y - HAND_TO_TCP_Z_M * ay, z - HAND_TO_TCP_Z_M * az
++
++
+ def _cartesian(ctx: NodeContext, x: float, y: float, z: float, rotation: Quaternion) -> None:
++    """Move the TCP (fingertip) to (x, y, z). ``robot.go_to_pose_cartesian`` takes a TCP target;
++    the planner fallback is given the hand->TCP offset so it reaches the same TCP pose (without it
++    cuRobo puts the hand link at the target and the TCP ends ~0.10 m low). ``robot.get_ee_pose``
++    reports the hand link, so the reach check compares it with the hand position the TCP target
++    implies."""
+     pose = {"position": {"x": float(x), "y": float(y), "z": float(z)}, "rotation": rotation}
+     try:
+         ctx.tool("robot.go_to_pose_cartesian", pose=pose)
+@@ -151,6 +171,7 @@ def _cartesian(ctx: NodeContext, x: float, y: float, z: float, rotation: Quatern
+             "curobo.plan_to_pose",
+             target_pose=pose,
+             start_joint_position=observation["arms"][0]["joint_state"],
++            tcp_offset={"x": 0.0, "y": 0.0, "z": HAND_TO_TCP_Z_M},
+         )
+         if not plan.get("success") or not plan.get("trajectory"):
+             raise RuntimeError("CuRobo could not plan the clear-space transport leg") from exc
+@@ -158,16 +179,15 @@ def _cartesian(ctx: NodeContext, x: float, y: float, z: float, rotation: Quatern
+             "robot.execute_trajectory", trajectory=plan["trajectory"], max_steps_per_waypoint=60
+         )
+     reached = ctx.tool("robot.get_ee_pose")["pose"]["position"]
++    hx, hy, hz = _hand_for_tcp(float(x), float(y), float(z), rotation)
+     error = math.sqrt(
+-        (float(reached["x"]) - float(x)) ** 2
+-        + (float(reached["y"]) - float(y)) ** 2
+-        + (float(reached["z"]) - float(z)) ** 2
++        (float(reached["x"]) - hx) ** 2 + (float(reached["y"]) - hy) ** 2 + (float(reached["z"]) - hz) ** 2
+     )
+     if error > 0.03:
+         raise RuntimeError(
+             f"transport leg did not reach its requested pose: error={error:.3f} m, "
+-            f"requested=({x:.3f}, {y:.3f}, {z:.3f}), "
+-            f"reached=({reached['x']:.3f}, {reached['y']:.3f}, {reached['z']:.3f})"
++            f"requested TCP=({x:.3f}, {y:.3f}, {z:.3f}) (hand ({hx:.3f}, {hy:.3f}, {hz:.3f})), "
++            f"reached hand=({reached['x']:.3f}, {reached['y']:.3f}, {reached['z']:.3f})"
+         )
+ 
+ 

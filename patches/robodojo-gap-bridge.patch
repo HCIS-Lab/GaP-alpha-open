@@ -1,0 +1,115 @@
+RoboDojo patch for GaP's RoboDojo bridge (gap/envs/robodojo_server.py).
+
+Base: https://github.com/robodojo-benchmark/RoboDojo commit f57e1633ffed59761bc8e568cfe7530c4b33381c
+Apply in the RoboDojo checkout:   git apply /path/to/GaP-alpha-open/patches/robodojo-gap-bridge.patch
+
+Adds to env/planner_manager/curobo_planner.py (CuroboPlanner):
+- set_extra_cuboids(): run-time obstacles next to the table (the bridge puts the idle arm in the world,
+  one cuboid per collision sphere, before planning the other arm);
+- robot_spheres(): the arm's collision spheres at a joint configuration;
+- ROBODOJO_CUROBO_JOINT_LIMITS: planner-only joint ranges, written into a copy of the URDF the planner
+  loads (the simulated robot keeps its own); the bridge sets it from --planner-joint-limits.
+Without this patch robot.go_to_pose / go_home fail (no set_extra_cuboids / robot_spheres).
+
+diff --git a/env/planner_manager/curobo_planner.py b/env/planner_manager/curobo_planner.py
+index 311c075..7cdd479 100644
+--- a/env/planner_manager/curobo_planner.py
++++ b/env/planner_manager/curobo_planner.py
+@@ -1,9 +1,14 @@
+ from copy import deepcopy
++import json
++import os
++import tempfile
++import xml.etree.ElementTree as ET
+ 
+ from curobo.batch_motion_planner import BatchMotionPlanner, MotionPlannerCfg
+ from curobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg
+ from curobo.motion_planner import MotionPlanner
+ import curobo.runtime as _curobo_runtime
++from curobo.scene import Scene as SceneCfg
+ from curobo.types import (
+     DeviceCfg,
+     GoalToolPose,
+@@ -21,6 +26,10 @@ from utils.transformer import calculate_target_pose
+ 
+ _curobo_runtime.cuda_graph_reset = True
+ 
++# Room for obstacles added at run time (set_extra_cuboids) next to the table;
++# cuRobo sizes its obstacle buffers once, when the solvers are built.
++CUBOID_CACHE = 96
++
+ 
+ class CuroboPlanner:
+     def __init__(
+@@ -407,6 +416,21 @@ class CuroboPlanner:
+             "joint_value": joint_solution,
+         }
+ 
++    def set_extra_cuboids(self, cuboids):
++        """Replace the run-time obstacles with ``cuboids`` ({name: {"dims",
++        "pose"}}, planner frame = arm base frame); the table always stays."""
++        if len(cuboids) + len(self.scene_model["cuboid"]) > CUBOID_CACHE:
++            raise ValueError(f"{len(cuboids)} extra cuboids exceed CUBOID_CACHE={CUBOID_CACHE}")
++        scene = {"cuboid": {**self.scene_model["cuboid"], **cuboids}}
++        for solver in (self.motion_planner, self.motion_planner_batch, self.ik_solver):
++            solver.update_world(SceneCfg.create(deepcopy(scene)))
++
++    def robot_spheres(self, joint_pos):
++        """Collision spheres (x, y, z, r) of the arm at ``joint_pos``, in the
++        planner frame; disabled spheres have r <= 0."""
++        state = self.ik_solver.compute_kinematics(self._build_joint_state(joint_pos))
++        return state.robot_spheres.detach().cpu().numpy().reshape(-1, 4)
++
+     def _trans_from_world_to_base(self, base_pose, target_pose):
+         """
+         transform target pose from world frame to base frame
+@@ -478,6 +502,9 @@ class CuroboPlanner:
+             "grasp_contact_link_names",
+         }
+         kinematics = {k: v for k, v in kinematics.items() if k in kinematics_allowed}
++        limits = os.environ.get("ROBODOJO_CUROBO_JOINT_LIMITS")
++        if limits and kinematics.get("urdf_path"):
++            kinematics["urdf_path"] = self._urdf_with_limits(kinematics["urdf_path"], json.loads(limits))
+         robot_cfg_v2 = {
+             "robot_cfg": {"kinematics": kinematics},
+             "load_dynamics": bool(yml_data.get("load_dynamics", False)),
+@@ -503,11 +530,31 @@ class CuroboPlanner:
+         }
+         return robot_cfg_v2, scene_model
+ 
++    @staticmethod
++    def _urdf_with_limits(urdf_path, limits):
++        """Copy of ``urdf_path`` with the planner-only joint ranges ``limits``
++        ({joint: [lower, upper]}); the simulated robot keeps its own."""
++        root = ET.parse(urdf_path).getroot()
++        for joint in root.iter("joint"):
++            lim = joint.find("limit")
++            if joint.get("name") in limits and lim is not None:
++                lo, hi = limits[joint.get("name")]
++                lim.set("lower", str(lo))
++                lim.set("upper", str(hi))
++        tmp = tempfile.mkdtemp(prefix="curobo_urdf_")
++        for name in os.listdir(os.path.dirname(urdf_path)):  # relative mesh paths keep resolving
++            os.symlink(os.path.join(os.path.dirname(urdf_path), name), os.path.join(tmp, name))
++        out = os.path.join(tmp, os.path.basename(urdf_path))
++        os.unlink(out)
++        ET.ElementTree(root).write(out)
++        return out
++
+     def _build_motion_planner_cfg(self, max_batch_size):
+         cfg = MotionPlannerCfg.create(
+             robot=self.robot_cfg,
+             scene_model=self.scene_model,
+             device_cfg=self.device_cfg,
++            collision_cache={"cuboid": CUBOID_CACHE},
+             num_ik_seeds=32,
+             num_trajopt_seeds=4,
+             self_collision_check=True,
+@@ -527,6 +574,7 @@ class CuroboPlanner:
+             robot=self.robot_cfg,
+             scene_model=self.scene_model,
+             device_cfg=self.device_cfg,
++            collision_cache={"cuboid": CUBOID_CACHE},
+             num_seeds=32,
+             seed_solver_num_seeds=32,
+             position_tolerance=0.001,

@@ -35,11 +35,12 @@ cp gap_alpha/env.example.sh gap_alpha/env.sh   # 依這台機器修改（git 不
 
 ### 0.2 open-robot-skills 的 patch
 
-`patches/` 有三個要套到 open-robot-skills 的 patch（§0.1 的指令已經套用）：
+`patches/` 有四個要套到 open-robot-skills 的 patch（§0.1 的指令已經套用）：
 
 | patch | 內容 |
 |---|---|
 | `open-robot-skills-curobo-build-isolation.patch` | 拿掉 `no-build-isolation-package = ["nvidia-curobo"]`。這是 cuRobo v0.7 安裝時要編譯 CUDA extension 留下的設定；釘住的 cuRoboV2 安裝時不編譯，設定反而讓全新的 venv 裝不起來（`No module named 'setuptools'`）。沒有這個 patch，`gap skills install curobo` 會失敗 |
+| `open-robot-skills-curobo-mesh-collision.patch` | 修正釘住的 cuRoboV2 `4ea7736` 兩個 mesh 碰撞 bug（§0.3 最後一段）。沒有這個 patch，場景裡只要有小物體，`curobo.plan_to_grasp_poses` 就規劃不出來，LIBERO quickstart 會在 `grasp_sg.plan` 中止 |
 | `open-robot-skills-vlm-claude_code.patch` | `tools/vlm` 加上 claude_code provider，runtime VLM 也能用 Claude（`GAP_VLM_MODEL`、`GAP_VLM_EFFORT`） |
 | `open-robot-skills-transport-frame-fix.patch` | `transporting-objects` 的 fallback 呼叫 `curobo.plan_to_pose` 時補上 `tcp_offset`（§3.1 最後一段） |
 
@@ -53,7 +54,19 @@ cp gap_alpha/env.example.sh gap_alpha/env.sh   # 依這台機器修改（git 不
 
 LIBERO adapter 的 skill registry 是完整的 open-robot-skills（`env.sh` 的 `GAP_SKILLS_PATH`），所以 codegen 和 Graph Update 都看得到 `curobo.*`。釘住的 cuRoboV2 在執行時才透過 `cuda.core`（NVRTC，pip wheel）編譯 kernel，所以安裝和執行都不需要系統的 CUDA toolkit 或 `CUDA_HOME`；每個 process 第一次規劃約多 20 秒。
 
-**已知問題（上游）**：在叢集 RTX 3090／4090、全新安裝（cuRoboV2 `4ea7736`、warp-lang 1.14.0，都照 lock 檔）上，`curobo.plan_to_grasp_poses` 只要碰撞場景裡有桌面以外的物體 mesh，IK 就全部失敗（`plan_pose status=N/A`）。這包括離目標很遠的一個 5 cm 方塊，以及很容易到達的目標。沒有場景或只有桌面時則規劃得出來。所以 `examples/libero_quickstart/graph_planner` 會在 `grasp_sg.plan` 中止。純上游 graph-as-policy 在同一環境失敗得一模一樣，問題在 open-robot-skills 的 cuRoboV2 移植（`tools/curobo/_curobo_impl.py`），和 GaP-alpha 的修改無關。self-learning 迴圈本身不受影響：這種 episode 會被判為有效的 0 分。
+**cuRoboV2 的 mesh 碰撞 bug（`open-robot-skills-curobo-mesh-collision.patch`）**：open-robot-skills 釘住的 cuRoboV2 `4ea7736` 有兩個 mesh 碰撞的 bug，上游 graph-as-policy 加上 open-robot-skills 會一模一樣地遇到，和 GaP-alpha 的修改無關。
+
+1. **小物體和所有東西都相撞。** `curobo/_src/geom/data/data_mesh.py` 的 `compute_local_sdf[_with_grad]` 把最近點查詢的距離上限設成 mesh 外框對角線的一半，查不到時直接把這個上限當成距離回傳。所以比 mesh 外框對角線一半還大的機器人碰撞球（Franka 最大 6 cm），不論離多遠都被判成穿透。
+   - LIBERO 的小物體（外框對角線一半約 4–6 cm）只要在場景裡，IK 就全部不可行（`plan_pose status=N/A`），quickstart 會在 `grasp_sg.plan` 中止。
+   - NVlabs 在 curobo PR #682（`e0b1030`）修了這個 bug，但包含修正的 commit 都已經拿掉 open-robot-skills 用到的 `PoseCostMetric` API，所以沒辦法直接換版本。
+2. **舊的幾何留在快取裡。** cuRobo 用 mesh 名稱快取 warp mesh，`clear_scene_cache()` 不會清掉。下一次場景裡同名（`scene_0`、`scene_1`……）但形狀不同的 mesh，會被當成第一次載入的形狀來檢查碰撞，可能規劃出穿過障礙物的路徑。
+
+patch 在 `tools/curobo/_curobo_impl.py` import 時包住 cuRobo 的 `MeshData`：每次載入 mesh 後把外框尺寸的下限拉到 0.3 m，讓查詢範圍夠大，範圍內的距離仍是精確值；同名 mesh 的頂點或面不同時就重新載入。它也在 `tests/test_curobo.py` 加了回歸測試 `test_plan_to_grasp_poses_small_mesh_gpu`。Connector 的 IK backend（§0.3 第 1 點）import 的是同一個檔案，所以一起修到。
+
+驗證：
+- 原本失敗的場景全部規劃成功：只放 5 cm 方塊、桌面加物體、LIBERO episode 的完整場景、那次失敗的抓取姿態。
+- 方塊擋住手部或手腕時仍然失敗，碰撞檢查沒有被關掉。
+- quickstart 的 `libero_object_all_variance` task 0（seed 1、2）原本都在 `grasp_sg.plan` 中止，修正後兩個 episode 都成功（reward 1.0）。
 
 雙臂 ARX-X5 平台（RoboDojo、RoboTwin）**不接** cuRobo bundle：bundle 只有 Franka 的設定，所以這兩個平台用 `robotwin-skills/`（只含 geometry、grounding-dino、sam3、vlm 的 registry），運動由模擬器內的 planner 規劃（RoboDojo 自己的 cuRobo，§0.5）。
 

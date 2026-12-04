@@ -1,0 +1,133 @@
+diff --git a/tests/test_curobo.py b/tests/test_curobo.py
+index 70cbf92..b50e460 100644
+--- a/tests/test_curobo.py
++++ b/tests/test_curobo.py
+@@ -173,3 +173,45 @@ def test_plan_to_grasp_poses_gpu_smoke(tool_registry):
+     if out["success"]:
+         assert out["goalset_index"] in (0, 1)
+         assert out["trajectory"] is not None
++
++
++def _cube(center, edge):
++    """Closed axis-aligned cube mesh (8 vertices, 12 outward triangles) at ``center``."""
++    h = edge / 2.0
++    c = np.asarray(center, dtype=np.float32)
++    verts = c + h * np.array(
++        [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
++         [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], dtype=np.float32)
++    faces = np.array(
++        [[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
++         [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]], dtype=np.int32)
++    return verts, faces
++
++
++@pytest.mark.gpu
++def test_plan_to_grasp_poses_small_mesh_gpu(tool_registry):
++    """A small object far from the arm must not block planning; one around the hand must.
++
++    cuRoboV2 4ea7736 capped the mesh distance query at half the mesh's AABB diagonal, so
++    a 5 cm object put every robot sphere wider than 4.3 cm "in collision" wherever it
++    was (curobo PR #682). The scene below failed with success=False before
++    ``_curobo_impl._patch_v2_mesh_data``. The second call reuses the mesh name, which
++    also checks that the warp-mesh cache does not keep the first geometry.
++    """
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("curobo")
++    if not torch.cuda.is_available():
++        pytest.skip("needs a CUDA device")
++
++    def plan(center, edge):
++        verts, faces = _cube(center, edge)
++        world = {"meshes": [{"name": "obj", "vertices": verts, "faces": faces, "pose": None}]}
++        return tool_registry.invoke(
++            "curobo.plan_to_grasp_poses",
++            world_config=world,
++            start_joint_position={"positions": _FRANKA_HOME},
++            grasp_poses=[_pose(0.45, 0.0, 0.25)],
++        )
++
++    assert plan([0.45, -0.3, 0.025], 0.05)["success"] is True
++    assert plan([0.45, 0.0, 0.30], 0.10)["success"] is False
+diff --git a/tools/curobo/_curobo_impl.py b/tools/curobo/_curobo_impl.py
+index 90b280a..10081c1 100644
+--- a/tools/curobo/_curobo_impl.py
++++ b/tools/curobo/_curobo_impl.py
+@@ -141,6 +141,78 @@ try:
+ except Exception:  # noqa: BLE001 — warp absent/old: leave as-is
+     pass
+ 
++# --- cuRoboV2 4ea7736 mesh-collision fixes ------------------------------------
++# 1. Small meshes collide with everything.  ``compute_local_sdf[_with_grad]``
++#    (curobo/_src/geom/data/data_mesh.py) caps the warp closest-point query at
++#    half the mesh's AABB diagonal and, when nothing is found within that cap,
++#    returns the cap itself as the signed distance.  The sphere kernel computes
++#    penetration = radius + activation - sdf, so every robot sphere larger than
++#    half the AABB diagonal of some mesh is "in collision" with it wherever it is
++#    (the 5 cm LIBERO objects vs Franka's 6 cm spheres: IK success 0, plan status
++#    N/A).  NVlabs fixed it in curobo PR #682 (e0b1030), but every commit with the
++#    fix also drops the PoseCostMetric API this port uses.  ``MeshData.dims`` is
++#    read only for that cap, so floor it after every load: the query then reaches
++#    far enough and distances within it are exact.
++# 2. Stale geometry.  ``MeshData`` caches warp meshes by name and
++#    ``clear_scene_cache()`` keeps that cache, so a later scene whose mesh reuses a
++#    name (scene_0, scene_1, ... from build_world_config) was checked against the
++#    first geometry ever loaded under it.  Reload when the vertices/faces differ.
++_MESH_QUERY_DIM_FLOOR_M = 0.3  # per AABB axis: query cap >= 0.26 m, far above any robot sphere
++
++
++def _patch_v2_mesh_data() -> None:
++    try:
++        import hashlib
++
++        from curobo._src.geom.data.data_mesh import MeshData  # type: ignore
++    except ImportError:
++        return
++    if getattr(MeshData, "_gap_patched", False):
++        return
++    orig_load_batch = MeshData.load_batch
++    orig_add = MeshData.add
++    orig_load_into_cache = MeshData._load_mesh_into_cache
++
++    def _fingerprint(mesh) -> str:
++        verts, faces = mesh.get_mesh_data()
++        h = hashlib.blake2b(digest_size=16)
++        h.update(np.ascontiguousarray(np.asarray(verts, dtype=np.float32)).tobytes())
++        h.update(np.ascontiguousarray(np.asarray(faces, dtype=np.int64)).tobytes())
++        return h.hexdigest()
++
++    def _load_mesh_into_cache(self, mesh):
++        fps = self.__dict__.setdefault("_gap_fingerprints", {})
++        fp = _fingerprint(mesh)
++        old = self.wp_cache.get(mesh.name)
++        if old is not None and fps.get(mesh.name) != fp:
++            # Keep the old warp mesh alive until the slots that may still point at
++            # it are overwritten (see load_batch below).
++            self.__dict__.setdefault("_gap_retired", []).append(old)
++            del self.wp_cache[mesh.name]
++        fps[mesh.name] = fp
++        return orig_load_into_cache(self, mesh)
++
++    def load_batch(self, meshes, env_idx):
++        orig_load_batch(self, meshes, env_idx)
++        n = len(meshes)
++        if n:
++            self.dims[env_idx, :n, :3].clamp_(min=_MESH_QUERY_DIM_FLOOR_M)
++        if self.num_envs == 1:
++            self.__dict__.get("_gap_retired", []).clear()
++
++    def add(self, mesh, env_idx=0):
++        idx = orig_add(self, mesh, env_idx)
++        self.dims[env_idx, idx, :3].clamp_(min=_MESH_QUERY_DIM_FLOOR_M)
++        return idx
++
++    MeshData._load_mesh_into_cache = _load_mesh_into_cache
++    MeshData.load_batch = load_batch
++    MeshData.add = add
++    MeshData._gap_patched = True
++
++
++_patch_v2_mesh_data()
++
+ # Franka panda_hand to gripper fingertip pad center (along hand z).
+ # From MuJoCo panda_scene.xml:
+ #   finger body at pos="0 0 0.0584" from panda_hand

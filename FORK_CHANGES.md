@@ -17,6 +17,7 @@ GaP-alpha fork 自 [graph-robots/graph-as-policy](https://github.com/graph-robot
 | `robotwin-skills/` | 給 RoboTwin／RoboDojo 雙臂平台用的 skill registry。`grasping-direct-ik`、`transporting-objects` 是我們改寫的版本，其他項目是指向 `../../../open-robot-skills/` 的 symlink，需要把 [open-robot-skills](https://github.com/graph-robots/open-robot-skills) clone 在 repo 的旁邊。 |
 | `patches/open-robot-skills-vlm-claude_code.patch` | open-robot-skills 的 `tools/vlm` 加上 claude_code provider。 |
 | `patches/open-robot-skills-curobo-build-isolation.patch` | open-robot-skills 根目錄和 `tools/curobo` 的 `pyproject.toml` 拿掉同一個 `no-build-isolation-package` 設定，`gap skills install curobo` 才能在全新環境安裝。 |
+| `patches/open-robot-skills-curobo-mesh-collision.patch` | open-robot-skills 的 `tools/curobo/_curobo_impl.py` 修正釘住的 cuRoboV2 `4ea7736` 兩個 mesh 碰撞 bug：mesh 距離查詢上限太小，小物體會和所有碰撞球相撞（上游 curobo PR #682 修的問題）；同名 mesh 換了形狀仍用快取裡的舊形狀。另在 `tests/test_curobo.py` 加回歸測試。 |
 | `patches/open-robot-skills-transport-frame-fix.patch` | open-robot-skills `transporting-objects` 的 cuRobo fallback 補上 `tcp_offset`。 |
 | `patches/robodojo-gap-bridge.patch` | RoboDojo 的 `CuroboPlanner`：run-time 障礙物、碰撞球、planner 專用關節範圍（RoboDojo bridge 需要）。 |
 
